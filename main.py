@@ -1,379 +1,268 @@
-"""Exact minimum set cover, tuned for small dense batches.
+"""Exact minimum set cover, pure Python.
 
-Method, in order:
-  * reduction: duplicate and dominated subsets are dropped, and a subset
-    that alone covers some element is forced into every cover;
-  * elements are relabelled rarest-first so the low bits of the uncovered
-    mask are the most constrained elements;
-  * a quantised dual weighting (integer units, every subset's total
-    weight bounded) gives a lower bound, and a greedy cover improved
-    by a beam search over uncovered masks gives an upper one;
-  * a decision search then tries k = lower, lower+1, ... subsets:
-    branch on a rare uncovered element over the subsets covering it,
-    with sibling exclusion (earlier candidates are banned in later
-    branches), pruned by the dual weight of the uncovered elements,
-    by the packed per-subset gains (one byte per subset inside a single
-    integer, updated in parallel), and by a greedy packing bound.
+Pipeline per instance: dedupe and dominance reduction, rarity
+reordering of the elements, a quantized dual-ascent lower bound,
+a width-48 beam upper bound (bucket selection by remaining
+popcount), then a decision DFS that branches on the uncovered
+element with the fewest available sets, bans earlier siblings,
+skips dominated candidates, and prunes with a packed-gain bound
+(one gain byte per set inside a single integer, so the sum of
+the largest ``room`` gains is a few byte counts) plus the dual
+weight bound.  Failed states are memoized by (uncovered, banned)
+at shallow depth.  Room budgets run from the upper bound down,
+sharing the memo.  No approximation or budget cut-off is used.
 """
 
 import os
 
-BIT = tuple(1 << i for i in range(64))
-DUAL_SCALE = 15
+S = 15
+BEAM_WIDTH = 48
 
 
-def _reduce(universe_size, subsets):
-    """Drop duplicates/dominated subsets and apply forced subsets.
-
-    Returns (forced_count, remaining_subsets, remaining_universe_mask,
-    containing), where containing[e] lists the remaining subsets that
-    hold element e, or None when some element is in no subset.
-    """
-    full = (1 << universe_size) - 1
-    sets = list(dict.fromkeys(s for s in subsets if s))
+def solve(U, raw_lists):
+    if U == 0:
+        return 0
+    full0 = (1 << U) - 1
+    seen = set()
     union = 0
-    for s in sets:
+    for lst in raw_lists:
+        s = 0
+        for e in lst:
+            s |= 1 << e
         union |= s
-    if union != full:
-        return None
-    forced = 0
-    while sets:
-        containing = [[] for _ in range(universe_size)]
-        for j, s in enumerate(sets):
-            m = s
-            while m:
-                b = m & -m
-                containing[b.bit_length() - 1].append(j)
-                m ^= b
-        degree = [len(c) for c in containing]
-        kept = []
-        kept_index = []
-        for j, s in enumerate(sets):
-            # A dominator of s must contain s's rarest element.
-            m = s
-            rarest = -1
-            rarest_degree = 1 << 30
-            while m:
-                b = m & -m
-                e = b.bit_length() - 1
-                if degree[e] < rarest_degree:
-                    rarest_degree = degree[e]
-                    rarest = e
-                m ^= b
-            dominated = False
-            for t in containing[rarest]:
-                if t != j and sets[t] != s and sets[t] | s == sets[t]:
-                    dominated = True
-                    break
-            if not dominated:
-                kept.append(s)
-                kept_index.append(j)
-        old_count = len(sets)
-        sets = kept
-        remap = [-1] * old_count
-        for new_j, old_j in enumerate(kept_index):
-            remap[old_j] = new_j
-        containing = [[remap[j] for j in c if remap[j] >= 0]
-                      for c in containing]
-        remaining = 0
-        for s in sets:
-            remaining |= s
-        forced_set = 0
-        m = remaining
+        if s:
+            seen.add(s)
+    if union != full0:
+        return -1
+    cand = sorted(seen, key=int.bit_count, reverse=True)
+    kept = []
+    by_elem = {}
+    for s in cand:
+        e = (s & -s).bit_length() - 1
+        dominated = False
+        for t in by_elem.get(e, ()):
+            if s | t == t:
+                dominated = True
+                break
+        if dominated:
+            continue
+        kept.append(s)
+        m = s
+        while m:
+            b = m & -m
+            by_elem.setdefault(b.bit_length() - 1, []).append(s)
+            m ^= b
+    deg = [0] * U
+    lists = []
+    for s in kept:
+        lst = []
+        m = s
         while m:
             b = m & -m
             e = b.bit_length() - 1
+            lst.append(e)
+            deg[e] += 1
             m ^= b
-            if len(containing[e]) == 1:
-                forced_set = sets[containing[e][0]]
-                break
-        if not forced_set:
-            return forced, sets, remaining, containing
-        forced += 1
-        sets = [s & ~forced_set for s in sets]
-        sets = [s for s in sets if s]
-    return forced, [], 0, []
-
-
-def _solve_one(universe_size, subsets):
-    reduced = _reduce(universe_size, subsets)
-    if reduced is None:
-        return -1
-    forced, sets, remaining, containing = reduced
-    if not remaining:
-        return forced
-
-    # Relabel remaining elements rarest-first.
-    elements = []
-    m = remaining
-    while m:
-        b = m & -m
-        elements.append(b.bit_length() - 1)
-        m ^= b
-    elements.sort(key=lambda e: len(containing[e]))
-    position = {e: i for i, e in enumerate(elements)}
-    relabelled = []
-    for s in sets:
-        t = 0
-        m = s
-        while m:
-            b = m & -m
-            t |= BIT[position[b.bit_length() - 1]]
-            m ^= b
-        relabelled.append(t)
-    sets = relabelled
-    containing = [containing[e] for e in elements]
-    n = len(elements)
-    count = len(sets)
-    full = (1 << n) - 1
-
-    # Quantised dual weights by round-robin ascent: in each round every
-    # element whose containing subsets all still have slack gains one
-    # unit.  Feasibility (subset weight <= DUAL_SCALE) is maintained
-    # throughout, so ceil(total / DUAL_SCALE) is a lower bound, and the
-    # weight of any uncovered remainder bounds the subsets still needed.
-    scale = DUAL_SCALE
-    slack = [scale] * count
-    weight = [0] * n
-    active = list(range(n))
-    slack_get = slack.__getitem__
-    for _ in range(scale):
-        nxt = []
-        for e in active:
-            owners = containing[e]
-            if min(map(slack_get, owners)) > 0:
-                weight[e] += 1
-                for j in owners:
-                    slack[j] -= 1
-                nxt.append(e)
-        active = nxt
-        if not active:
-            break
-    total_weight = sum(weight)
-    lower = -(-total_weight // scale)
-
-    # Packed gains: byte j of `packed` is subset j's uncovered count.
-    # incidence[e] has a 1 in the byte of every subset containing e, so
-    # covering elements updates all gains with one integer subtraction.
-    incidence = [0] * n
+        lists.append(lst)
+    order = sorted(range(U), key=lambda e: deg[e])
+    pos = [0] * U
+    for i, e in enumerate(order):
+        pos[e] = i
+    sets = []
+    newlists = []
+    for lst in lists:
+        nl = [pos[e] for e in lst]
+        newlists.append(nl)
+        s = 0
+        for e in nl:
+            s |= 1 << e
+        sets.append(s)
+    M = len(sets)
+    full = (1 << U) - 1
+    elem_sets = [[] for _ in range(U)]
+    dec = [0] * U
     packed0 = 0
-    for j, s in enumerate(sets):
-        packed0 |= s.bit_count() << (8 * j)
-        m = s
-        while m:
-            b = m & -m
-            incidence[b.bit_length() - 1] |= 1 << (8 * j)
-            m ^= b
-    field_mask0 = (1 << (8 * count)) - 1
-
-    # Greedy upper bound, reading gains straight out of the packed word.
-    uncovered = full
-    upper = 0
-    packed = packed0
-    field_mask = field_mask0
-    while uncovered:
-        gains = packed.to_bytes(count, "little")
-        j = gains.index(max(gains))
-        upper += 1
-        new = sets[j] & uncovered
-        uncovered &= ~sets[j]
-        delta = 0
-        m = new
-        while m:
-            b = m & -m
-            delta += incidence[b.bit_length() - 1]
-            m ^= b
-        field_mask &= ~(0xFF << (8 * j))
-        packed = (packed - (delta & field_mask)) & field_mask
-    if upper - lower >= 2 and n >= 30:
-        # Beam search for a cover smaller than the greedy one: states are
-        # uncovered masks, expanded over the subsets covering the rarest
-        # uncovered element, keeping the 40 states with fewest uncovered
-        # elements per depth.  Only depths below `upper` are explored.
-        states = {full}
-        for depth in range(1, upper):
-            nxt = set()
-            found = False
-            for uncovered in states:
-                e = (uncovered & -uncovered).bit_length() - 1
-                for j in containing[e]:
-                    rest = uncovered & ~sets[j]
-                    if not rest:
-                        found = True
-                        break
-                    nxt.add(rest)
-                if found:
-                    break
-            if found:
-                upper = depth
+    dec_count = [0] * M
+    setmask = [0] * M
+    for i, nl in enumerate(newlists):
+        packed0 |= len(nl) << (8 * i)
+        bit = 1 << (8 * i)
+        v = 0
+        sm = 0
+        for e in nl:
+            elem_sets[e].append(i)
+            dec[e] |= bit
+            v |= 1 << (8 * e)
+            sm |= 0xFF << (8 * e)
+        dec_count[i] = v
+        setmask[i] = sm
+    counts0 = 0
+    for e in range(U):
+        counts0 |= len(elem_sets[e]) << (8 * e)
+    w = [0] * U
+    slack = [S] * M
+    for e in range(U):
+        d = S
+        for i in elem_sets[e]:
+            if slack[i] < d:
+                d = slack[i]
+        if d:
+            w[e] = d
+            for i in elem_sets[e]:
+                slack[i] -= d
+    total_w = sum(w)
+    lb = (total_w + S - 1) // S
+    nsets = [full ^ s for s in sets]
+    states = [full]
+    depth = 0
+    while True:
+        if 0 in states:
+            ub = depth
+            break
+        nxt = set()
+        add = nxt.add
+        for rem in states:
+            e = (rem & -rem).bit_length() - 1
+            for i in elem_sets[e]:
+                add(rem & nsets[i])
+        buckets = [[] for _ in range(U + 1)]
+        for rem in nxt:
+            buckets[rem.bit_count()].append(rem)
+        states = []
+        for b in buckets:
+            states.extend(b)
+            if len(states) >= BEAM_WIDTH:
                 break
-            if len(nxt) > 40:
-                nxt = set(sorted(nxt, key=int.bit_count)[:40])
-            # (ties keep set order, which is deterministic for int masks)
-            states = nxt
-    if lower >= upper:
-        return forced + upper
+        states = states[:BEAM_WIDTH]
+        depth += 1
+    if lb >= ub:
+        return ub
+    shift = 8 * M
+    mask_dec = (1 << shift) - 1
+    comb_elem = [dec[e] | (w[e] << shift) for e in range(U)]
+    comb_memo = {}
+    maxgain = max(len(nl) for nl in newlists)
 
-    candidates = [sorted(c, key=lambda j: -sets[j].bit_count())
-                  for c in containing]
-    candidate_mask = [0] * n
-    for e in range(n):
-        mask = 0
-        for j in containing[e]:
-            mask |= BIT[j]
-        candidate_mask[e] = mask
-    # conflict[e]: elements sharing some subset with e.  A greedy scan
-    # picking uncovered elements outside earlier conflicts yields a
-    # packing: those elements need pairwise distinct subsets.
-    conflict = []
-    for e in range(n):
-        mask = 0
-        for j in containing[e]:
-            mask |= sets[j]
-        conflict.append(mask)
-
-    failed = {}
-
-    def search(uncovered, banned, room, weight_left, packed, field_mask):
-        if not uncovered:
+    def dfs(rem, banned, room, wleft, packed, counts, memo, avail_mask, covmask):
+        if rem == 0:
             return True
-        if room == 0 or weight_left > room * scale:
+        if room == 0 or wleft > room * S:
             return False
+        gains = packed.to_bytes(M, "little")
+        need = rem.bit_count()
         if room == 1:
-            e = (uncovered & -uncovered).bit_length() - 1
-            for j in candidates[e]:
-                if not banned >> j & 1 and sets[j] & uncovered == uncovered:
-                    return True
-            return False
-        gains = packed.to_bytes(count, "little")
-        # Gain bound: the room largest gains must cover the remainder.
-        # Counting byte values from the top avoids sorting all gains.
-        need = uncovered.bit_count()
+            return gains.count(need) > 0
+        r = room
         total = 0
-        places = room
-        for value in range(max(gains), 0, -1):
-            here = gains.count(value)
-            if here >= places:
-                total += places * value
+        v = maxgain if maxgain < need else need
+        while v > 0:
+            c = gains.count(v)
+            if c >= r:
+                total += r * v
+                r = 0
                 break
-            total += here * value
-            places -= here
-            if total >= need:
-                break
+            if c:
+                total += c * v
+                r -= c
+                if total >= need:
+                    break
+            v -= 1
+            if total + r * v < need:
+                return False
         if total < need:
             return False
-        # Packing bound.
-        m = uncovered
-        packing = 0
-        while m:
-            e = (m & -m).bit_length() - 1
-            packing += 1
-            if packing > room:
+        key = None
+        if room >= 5:
+            key = (rem, banned)
+            if key in memo:
                 return False
-            m &= ~conflict[e]
-        if room >= 6:
-            key = (uncovered, banned)
-            if failed.get(key, -1) >= room:
-                return False
-        else:
-            key = None
-        # Branch on the most constrained of the four rarest uncovered
-        # elements (fewest unbanned covering subsets).
-        m = uncovered
-        branch_element = -1
-        branch_options = 1 << 30
-        seen = 0
-        while m and seen < 4:
-            b = m & -m
-            e = b.bit_length() - 1
-            m ^= b
-            seen += 1
-            options = (candidate_mask[e] & ~banned).bit_count()
-            if options < branch_options:
-                branch_options = options
-                branch_element = e
-                if options <= 1:
-                    break
-        if branch_options == 0:
+        cb = (counts | covmask).to_bytes(U, "little")
+        best = min(cb)
+        if best == 0:
+            if key is not None:
+                memo.add(key)
             return False
-        ordered = sorted(candidates[branch_element],
-                         key=gains.__getitem__, reverse=True)
-        banned_so_far = banned
-        packed_so_far = packed
-        mask_so_far = field_mask
-        best_new = None
-        for j in ordered:
-            bit = BIT[j]
-            if banned_so_far & bit:
+        e = cb.index(best)
+        cands = [i for i in elem_sets[e] if not (banned >> i) & 1]
+        cands.sort(key=gains.__getitem__, reverse=True)
+        ban = banned
+        am = avail_mask
+        pk = packed
+        earlier = []
+        for i in cands:
+            s = sets[i]
+            cov = s & rem
+            dominated = False
+            for ec in earlier:
+                if cov | ec == ec:
+                    dominated = True
+                    break
+            if dominated:
+                ban |= 1 << i
+                counts -= dec_count[i]
+                am &= ~(0xFF << (8 * i))
+                pk &= am
                 continue
-            s = sets[j]
-            new = s & uncovered
-            if best_new is None:
-                best_new = new
-            elif new | best_new == best_new:
-                # Dominated by the first candidate: any cover using this
-                # subset can swap in the first candidate (or drop this
-                # one if both are used), so only ban it and move on.
-                banned_so_far |= bit
-                mask_so_far &= ~(0xFF << (8 * j))
-                packed_so_far &= mask_so_far
-                continue
-            weight_next = weight_left
-            delta = 0
-            m = new
-            while m:
-                b = m & -m
-                e = b.bit_length() - 1
-                weight_next -= weight[e]
-                delta += incidence[e]
-                m ^= b
-            if search(uncovered & ~s, banned_so_far, room - 1,
-                      weight_next, packed_so_far - (delta & mask_so_far),
-                      mask_so_far):
+            earlier.append(cov)
+            comb = comb_memo.get(cov)
+            if comb is None:
+                comb = 0
+                mm = cov
+                while mm:
+                    b = mm & -mm
+                    comb += comb_elem[b.bit_length() - 1]
+                    mm ^= b
+                comb_memo[cov] = comb
+            decv = comb & mask_dec
+            nw = wleft - (comb >> shift)
+            am_i = am & ~(0xFF << (8 * i))
+            if dfs(rem & ~s, ban | (1 << i), room - 1, nw,
+                   (pk - (decv & am)) & am_i, counts - dec_count[i],
+                   memo, am_i, covmask | setmask[i]):
                 return True
-            banned_so_far |= bit
-            mask_so_far &= ~(0xFF << (8 * j))
-            packed_so_far &= mask_so_far
-        if key is not None and failed.get(key, -1) < room:
-            failed[key] = room
+            ban |= 1 << i
+            counts -= dec_count[i]
+            am = am_i
+            pk &= am
+        if key is not None:
+            memo.add(key)
         return False
 
-    for k in range(lower, upper):
-        if search(full, 0, k, total_weight, packed0, field_mask0):
-            return forced + k
-    return forced + upper
+    best = ub
+    memo = set()
+    avail0 = (1 << (8 * M)) - 1
+    for k in range(ub - 1, lb - 1, -1):
+        if dfs(full, 0, k, total_w, packed0, counts0, memo, avail0, 0):
+            best = k
+        else:
+            break
+    return best
 
 
 def main():
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    names = [name for name in os.listdir(input_dir) if name.endswith(".in")]
-    names.sort()
-    name = names[0]
-    with open(os.path.join(input_dir, name), "rb") as handle:
-        numbers = list(map(int, handle.read().split()))
-    answers = []
-    index = 0
-    batches = numbers[index]
-    index += 1
-    bit = BIT
-    for _ in range(batches):
-        universe_size = numbers[index]
-        subset_count = numbers[index + 1]
-        index += 2
-        subsets = []
-        for _ in range(subset_count):
-            size = numbers[index]
-            index += 1
-            mask = 0
-            for e in numbers[index:index + size]:
-                mask |= bit[e]
-            index += size
-            subsets.append(mask)
-        answers.append(str(_solve_one(universe_size, subsets)))
-    out_name = name[:-3] + ".out"
-    with open(os.path.join(output_dir, out_name), "wb") as handle:
-        handle.write(("\n".join(answers) + "\n").encode())
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    name = None
+    for entry in os.listdir(in_dir):
+        if entry.endswith(".in"):
+            name = entry
+            break
+    with open(os.path.join(in_dir, name), "rb") as f:
+        data = list(map(int, f.read().split()))
+    it = iter(data)
+    T = next(it)
+    out = []
+    for _ in range(T):
+        U = next(it)
+        M = next(it)
+        lists = []
+        for _ in range(M):
+            k = next(it)
+            lists.append([next(it) for _ in range(k)])
+        out.append(str(solve(U, lists)))
+    stem = name[:-3]
+    with open(os.path.join(out_dir, stem + ".out"), "w") as f:
+        f.write("\n".join(out) + "\n")
 
 
 if __name__ == "__main__":
